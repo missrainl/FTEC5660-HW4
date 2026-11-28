@@ -20,7 +20,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
@@ -43,7 +43,84 @@ def table_to_text(table_html: str) -> str:
     LLM here.
     """
     ### YOUR CODE HERE
-    return ""
+
+    soup = BeautifulSoup(table_html, "lxml")
+    table = soup.find("table")
+
+    if table is None:
+        return ""
+
+    # Extract the table caption (usually contains units).
+    caption_tag = table.find("caption")
+    caption = caption_tag.get_text(" ", strip=True) if caption_tag else ""
+
+    # Extract column headers.
+    headers = []
+    thead = table.find("thead")
+
+    if thead:
+        header_rows = thead.find_all("tr")
+        if header_rows:
+            headers = [
+                cell.get_text(" ", strip=True)
+                for cell in header_rows[-1].find_all(
+                    ["th", "td"], recursive=False
+                )
+            ]
+
+    if not headers:
+        for tr in table.find_all("tr"):
+            cells = tr.find_all(["th", "td"], recursive=False)
+            if any(cell.name == "th" for cell in cells):
+                headers = [
+                    cell.get_text(" ", strip=True)
+                    for cell in cells
+                ]
+                break
+
+    lines = []
+
+    if caption:
+        lines.append(caption)
+
+    # Process each data row.
+    for tr in table.find_all("tr"):
+        cells = tr.find_all(["th", "td"], recursive=False)
+
+        if len(cells) < 2:
+            continue
+
+        # Skip section headings spanning the entire table.
+        if all(cell.name == "th" for cell in cells) and any(
+            cell.get("colspan") for cell in cells
+        ):
+            continue
+
+        row_label = cells[0].get_text(" ", strip=True)
+
+        if not row_label:
+            continue
+
+        parts = [row_label]
+
+        for i, cell in enumerate(cells[1:], start=1):
+            value = cell.get_text(" ", strip=True)
+
+            if not value:
+                continue
+
+            header = headers[i] if i < len(headers) else ""
+
+            if not header:
+                header = f"Column {i + 1}"
+
+            parts.append(f"{header}: {value}")
+
+        if len(parts) > 1:
+            lines.append(" | ".join(parts))
+
+    return "\n".join(lines)
+
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
@@ -53,7 +130,151 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
     ### YOUR CODE HERE
-    return []
+
+    soup = BeautifulSoup(html, "lxml")
+
+    # Remove navigation, scripts, styles and footers.
+    for tag in soup.find_all(["nav", "script", "style", "footer"]):
+        tag.decompose()
+
+    # Extract company name from the document heading.
+    h1 = soup.find("h1")
+    company = h1.get_text(" ", strip=True) if h1 else ""
+    company = re.sub(r"\s*\([^)]*\)\s*$", "", company).strip()
+
+    # Read the document's opening text to identify its type and year.
+    header_text = " ".join(list(soup.stripped_strings)[:30])
+
+    annual_match = re.search(
+        r"\bAnnual Report\s+(20\d{2})\b",
+        header_text,
+        re.I
+    )
+
+    earnings_match = re.search(
+        r"Full Year\s+(20\d{2})\s+Earnings Conference Call",
+        header_text,
+        re.I
+    )
+
+    research_match = re.search(
+        r"FY\s*(20\d{2})\s+results review",
+        header_text,
+        re.I
+    )
+
+    if annual_match:
+        doc_type = "annual_report"
+        fiscal_year = int(annual_match.group(1))
+
+    elif earnings_match:
+        doc_type = "earnings_call"
+        fiscal_year = int(earnings_match.group(1))
+
+    elif research_match or "Equity Research" in header_text:
+        doc_type = "research_report"
+        match = research_match or re.search(
+            r"\b(20\d{2})\b", header_text
+        )
+        fiscal_year = int(match.group(1)) if match else None
+
+    else:
+        return []
+
+    # Extract document content in its original order.
+    body = soup.body or soup
+    blocks = []
+
+    for element in body.find_all(
+        ["h1", "h2", "h3", "p", "li", "table"]
+    ):
+        if element.name == "table":
+            text = table_to_text(str(element))
+
+            # Keep each table row together.
+            if text:
+                blocks.extend(text.splitlines())
+        else:
+            text = element.get_text(" ", strip=True)
+            if text:
+                blocks.append(text)
+
+    # Split exceptionally long paragraphs without losing text.
+    def split_long_text(text, limit=1300):
+        parts = []
+        remaining = text.strip()
+
+        while len(remaining) > limit:
+            cut = max(
+                remaining.rfind(". ", 0, limit + 1),
+                remaining.rfind("; ", 0, limit + 1),
+                remaining.rfind(" ", 0, limit + 1)
+            )
+
+            if cut < limit * 0.55:
+                cut = limit
+            elif remaining[cut:cut + 2] in (". ", "; "):
+                cut += 1
+
+            parts.append(remaining[:cut].strip())
+            remaining = remaining[cut:].strip()
+
+        if remaining:
+            parts.append(remaining)
+
+        return parts
+
+    small_blocks = []
+
+    for block in blocks:
+        small_blocks.extend(split_long_text(block))
+
+    # Combine blocks into chunks of at most MAX_CHUNK_CHARS.
+    chunks = []
+    current_blocks = []
+    current_length = 0
+
+    for block in small_blocks:
+        added_length = len(block) + (1 if current_blocks else 0)
+
+        if current_blocks and (
+            current_length + added_length > MAX_CHUNK_CHARS
+        ):
+            chunks.append(
+                Document(
+                    page_content="\n".join(current_blocks),
+                    metadata={
+                        "source": file_name,
+                        "company": company,
+                        "fiscal_year": fiscal_year,
+                        "doc_type": doc_type
+                    }
+                )
+            )
+
+            current_blocks = [block]
+            current_length = len(block)
+
+        else:
+            current_blocks.append(block)
+            current_length += added_length
+
+    # Save the final chunk.
+    if current_blocks:
+        chunks.append(
+            Document(
+                page_content="\n".join(current_blocks),
+                metadata={
+                    "source": file_name,
+                    "company": company,
+                    "fiscal_year": fiscal_year,
+                    "doc_type": doc_type
+                }
+            )
+        )
+
+    return chunks
+
 
 
 def parse_query(question: str) -> dict:
