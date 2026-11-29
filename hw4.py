@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from bs4 import BeautifulSoup
+
+
 from dotenv import load_dotenv
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.documents import Document
@@ -32,6 +34,113 @@ load_dotenv()
 # =============================================================================
 # Your code: add imports, constants and helper functions here.
 # =============================================================================
+KNOWN_COMPANIES = set()
+QUERY_LLM = None
+import math
+from collections import Counter
+
+
+_STOPWORDS = set("""
+a an the is are was were be been being do does did
+what which who whom whose when where why how much many
+of for in on at to from by with and or as than more less
+its their his her this that these those
+company companies held set give gave has have had
+end ended year fiscal fy annual report research review
+results earnings call broker usd million millions
+december january february march april may june july
+august september october november
+share shares stock month months number total
+""".split())
+
+_SYNONYM_GROUPS = [
+    {"cash", "equivalent", "equivalents"},
+    {"account", "accounts", "receivable", "receivables"},
+    {"cfo", "chief", "financial", "officer"},
+    {"employee", "employees", "headcount", "staff", "personnel"},
+    {"revenue", "sales", "turnover"},
+    {"target", "price"},
+    {"auditor", "audit", "auditing"},
+    {"headquarters", "headquarter", "headquartered"},
+    {"borrowings", "borrowing", "debt", "loans"},
+]
+
+
+def _hw4_tokens(text):
+    text = unicodedata.normalize("NFKC", str(text)).casefold()
+    return re.findall(r"[a-z]+|[0-9]+(?:[,.][0-9]+)*", text)
+
+
+def _hw4_company_tokens(companies):
+    result = set()
+    for company in companies:
+        result.update(_hw4_tokens(company_key(company)))
+    return result
+
+
+def _hw4_query_concepts(question, companies):
+    company_tokens = _hw4_company_tokens(companies)
+
+    terms = [
+        token for token in _hw4_tokens(question)
+        if token not in _STOPWORDS
+        and token not in company_tokens
+        and not token.isdigit()
+        and len(token) > 1
+    ]
+
+    concepts = []
+    used = set()
+
+    for token in terms:
+        if token in used:
+            continue
+
+        group = next(
+            (g for g in _SYNONYM_GROUPS if token in g),
+            None
+        )
+
+        if group:
+            concepts.append(group)
+            used.update(group.intersection(terms))
+        else:
+            concepts.append({token})
+            used.add(token)
+
+    return concepts
+
+
+def _hw4_bm25_score(index, doc_id, query_tokens):
+    tf = index["term_freqs"][doc_id]
+    dl = index["lengths"][doc_id]
+    avgdl = index["avgdl"]
+    idf = index["idf"]
+
+    if avgdl <= 0:
+        return 0.0
+
+    k1 = 1.5
+    b = 0.75
+    score = 0.0
+
+    for token in set(query_tokens):
+        freq = tf.get(token, 0)
+
+        if freq == 0:
+            continue
+
+        denominator = freq + k1 * (
+            1 - b + b * dl / avgdl
+        )
+
+        score += (
+            idf.get(token, 0)
+            * freq * (k1 + 1)
+            / denominator
+        )
+
+    return score
 
 
 def table_to_text(table_html: str) -> str:
@@ -140,6 +249,8 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     # Extract company name from the document heading.
     h1 = soup.find("h1")
     company = h1.get_text(" ", strip=True) if h1 else ""
+    if company:
+        KNOWN_COMPANIES.add(company)
     company = re.sub(r"\s*\([^)]*\)\s*$", "", company).strip()
 
     # Read the document's opening text to identify its type and year.
@@ -283,7 +394,140 @@ def parse_query(question: str) -> dict:
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
     ### YOUR CODE HERE
-    return {}
+
+    global QUERY_LLM
+
+    # 1. Extract companies already found in the corpus.
+    matches = []
+
+    for name in KNOWN_COMPANIES:
+        base_name = company_key(name)
+
+        if not base_name:
+            continue
+
+        words = base_name.split()
+        pattern = (
+            r"(?<![a-z0-9])"
+            + r"[\W_]+".join(re.escape(w) for w in words)
+            + r"(?:[\W_]+(?:inc|corp|corporation|ltd|limited|plc|llc|co)\.?)?"
+            + r"(?![a-z0-9])"
+        )
+
+        for match in re.finditer(pattern, question, re.I):
+            matches.append((match.start(), match.group(0)))
+
+    matches.sort(key=lambda x: x[0])
+
+    companies = []
+    seen = set()
+
+    for _, name in matches:
+        key = company_key(name)
+
+        if key not in seen:
+            companies.append(name.strip())
+            seen.add(key)
+
+    # 2. Use DeepSeek when an unknown company may be present.
+    lower = question.lower()
+
+    is_comparison = (
+        " or " in lower
+        and (
+            "which company" in lower
+            or "which of" in lower
+        )
+    )
+
+    if not companies or (is_comparison and len(companies) < 2):
+        if QUERY_LLM is None:
+            QUERY_LLM = make_llm(
+                temperature=0.0,
+                thinking=False,
+                max_tokens=256
+            )
+
+        prompt = f"""
+Extract company names from this financial research question.
+
+Return ONLY valid JSON:
+{{"companies": ["Company A", "Company B"]}}
+
+Rules:
+- Include every company asked about, in order of appearance.
+- Include companies even if they are absent from the document collection.
+- For comparison questions, include both companies.
+- Do not include brokers, research firms or audit firms.
+- Do not include people, products or business segments.
+- Preserve company names as written.
+- If no company is mentioned, return an empty list.
+
+Question:
+{question}
+"""
+
+        response = QUERY_LLM.invoke(prompt)
+        content = response.content
+
+        if isinstance(content, list):
+            content = " ".join(
+                item.get("text", "") if isinstance(item, dict)
+                else str(item)
+                for item in content
+            )
+
+        json_match = re.search(r"\{[\s\S]*\}", str(content))
+
+        if json_match:
+            try:
+                data = json.loads(json_match.group(0))
+                llm_companies = data.get("companies", [])
+
+                if isinstance(llm_companies, list):
+                    companies = [
+                        str(name).strip()
+                        for name in llm_companies
+                        if isinstance(name, str) and name.strip()
+                    ]
+            except (ValueError, TypeError):
+                pass
+
+    # 3. Extract fiscal year.
+    year_match = re.search(
+        r"\b(?:FY\s*)?(20\d{2})\b",
+        question,
+        re.I
+    )
+
+    fiscal_year = (
+        int(year_match.group(1))
+        if year_match else None
+    )
+
+    # 4. Identify document type.
+    if re.search(
+        r"\b(earnings call|conference call)\b",
+        lower
+    ):
+        doc_type = "earnings_call"
+
+    elif re.search(
+        r"\b(results review|target price|price target|"
+        r"investment rating|forecast|broker)\b",
+        lower
+    ):
+        doc_type = "research_report"
+
+    else:
+        doc_type = "annual_report"
+
+    return {
+        "companies": companies,
+        "fiscal_year": fiscal_year,
+        "doc_type": doc_type
+    }
+
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -292,7 +536,51 @@ def build_index(chunks: list[Document]) -> Any:
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
     ### YOUR CODE HERE
-    return None
+ 
+    chunks = list(chunks or [])
+
+    tokenized = [
+        _hw4_tokens(chunk.page_content)
+        for chunk in chunks
+    ]
+
+    term_freqs = [
+        Counter(tokens)
+        for tokens in tokenized
+    ]
+
+    document_frequency = Counter()
+
+    for tokens in tokenized:
+        document_frequency.update(set(tokens))
+
+    total_docs = len(chunks)
+
+    idf = {}
+
+    for term, frequency in document_frequency.items():
+        idf[term] = math.log(
+            1 + (
+                total_docs - frequency + 0.5
+            ) / (frequency + 0.5)
+        )
+
+    lengths = [len(tokens) for tokens in tokenized]
+
+    avgdl = (
+        sum(lengths) / total_docs
+        if total_docs else 0.0
+    )
+
+    return {
+        "chunks": chunks,
+        "tokens": tokenized,
+        "term_freqs": term_freqs,
+        "lengths": lengths,
+        "avgdl": avgdl,
+        "idf": idf,
+    }
+
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -301,7 +589,178 @@ def retrieve(index: Any, question: str) -> list[Document]:
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
     ### YOUR CODE HERE
-    return []
+
+    if not isinstance(index, dict) or not index.get("chunks"):
+        return []
+
+    parsed = parse_query(question)
+
+    if not isinstance(parsed, dict):
+        return []
+
+    companies = parsed.get("companies", [])
+
+    if isinstance(companies, str):
+        companies = [companies]
+
+    if not companies:
+        return []
+
+    # Remove duplicate company names.
+    unique_companies = []
+    seen = set()
+
+    for company in companies:
+        key = company_key(company)
+        if key and key not in seen:
+            unique_companies.append(company)
+            seen.add(key)
+
+    companies = unique_companies
+
+    doc_type = parsed.get("doc_type")
+    year = as_year(parsed.get("fiscal_year"))
+
+    if doc_type not in DOC_TYPES:
+        return []
+
+    chunks = index["chunks"]
+
+    # Filter documents by company, year and document type.
+    company_candidates = {}
+
+    for company in companies:
+        key = company_key(company)
+        candidates = []
+
+        for i, chunk in enumerate(chunks):
+            meta = chunk.metadata or {}
+
+            if company_key(meta.get("company", "")) != key:
+                continue
+
+            if meta.get("doc_type") != doc_type:
+                continue
+
+            if year is not None:
+                doc_year = as_year(meta.get("fiscal_year"))
+
+                if doc_year is None:
+                    continue
+
+                if doc_type == "annual_report":
+                    # Annual reports contain current and previous
+                    # fiscal-year figures.
+                    if doc_year not in (year, year + 1):
+                        continue
+                else:
+                    # FY2025 earnings calls and research reports
+                    # may discuss FY2026 forecasts.
+                    if doc_year not in (year, year - 1):
+                        continue
+
+            candidates.append(i)
+
+        if not candidates:
+            return []
+
+        company_candidates[key] = candidates
+
+    # Check whether the corpus contains the requested concepts.
+    concepts = _hw4_query_concepts(question, companies)
+
+    for key, candidates in company_candidates.items():
+        available_terms = set()
+
+        for i in candidates:
+            available_terms.update(index["tokens"][i])
+
+        if concepts:
+            matched = sum(
+                bool(concept.intersection(available_terms))
+                for concept in concepts
+            )
+
+            coverage = matched / len(concepts)
+
+            # Reject questions about information not disclosed.
+            if coverage < 0.80:
+                return []
+
+    # Build an expanded lexical query.
+    company_tokens = _hw4_company_tokens(companies)
+
+    query_tokens = [
+        token for token in _hw4_tokens(question)
+        if token not in _STOPWORDS
+        and token not in company_tokens
+        and (not token.isdigit() or len(token) == 4)
+    ]
+
+    for concept in concepts:
+        query_tokens.extend(concept)
+
+    query_tokens = list(dict.fromkeys(query_tokens))
+
+    if not query_tokens:
+        return []
+
+    # Rank chunks separately for each company.
+    ranked_by_company = {}
+
+    for key, candidates in company_candidates.items():
+        ranked = []
+
+        for i in candidates:
+            score = _hw4_bm25_score(
+                index, i, query_tokens
+            )
+
+            if score > 0:
+                ranked.append((score, i))
+
+        ranked.sort(reverse=True)
+
+        if not ranked:
+            return []
+
+        ranked_by_company[key] = ranked
+
+    # First select the best chunk for every requested company.
+    selected = []
+    selected_scores = {}
+
+    for key in company_candidates:
+        score, doc_id = ranked_by_company[key][0]
+
+        if doc_id not in selected:
+            selected.append(doc_id)
+            selected_scores[doc_id] = score
+
+    # Then fill remaining positions with the highest-scoring chunks.
+    remaining = []
+
+    for ranked in ranked_by_company.values():
+        remaining.extend(ranked)
+
+    remaining.sort(reverse=True)
+
+    for score, doc_id in remaining:
+        if len(selected) >= MAX_RETRIEVED:
+            break
+
+        if doc_id not in selected:
+            selected.append(doc_id)
+            selected_scores[doc_id] = score
+
+    # Best first, with at least one chunk per requested company.
+    selected.sort(
+        key=lambda i: selected_scores[i],
+        reverse=True
+    )
+
+    return [chunks[i] for i in selected[:MAX_RETRIEVED]]
+
 
 
 # =============================================================================
