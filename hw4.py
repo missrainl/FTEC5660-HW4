@@ -40,6 +40,7 @@ import math
 from collections import Counter
 
 
+
 _STOPWORDS = set("""
 a an the is are was were be been being do does did
 what which who whom whose when where why how much many
@@ -51,7 +52,12 @@ results earnings call broker usd million millions
 december january february march april may june july
 august september october november
 share shares stock month months number total
+large announce generate generated generates
+city percent management fourth quarter value hold
+spend spent earn earned meridian
 """.split())
+
+
 
 _SYNONYM_GROUPS = [
     {"cash", "equivalent", "equivalents"},
@@ -63,7 +69,16 @@ _SYNONYM_GROUPS = [
     {"auditor", "audit", "auditing"},
     {"headquarters", "headquarter", "headquartered"},
     {"borrowings", "borrowing", "debt", "loans"},
+
+    # Additional financial and semantic synonyms
+    {"guide", "guidance", "outlook", "expect", "expects", "expected"},
+    {"forecast", "forecasts", "estimate", "estimates",
+     "estimated", "projection", "projected"},
+    {"repurchase", "repurchases", "programme", "program",
+     "buyback", "buybacks"},
+    {"inventory", "inventories"},
 ]
+
 
 
 def _hw4_tokens(text):
